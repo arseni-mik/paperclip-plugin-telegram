@@ -30,6 +30,8 @@ export type CardState = {
   issueId: string;
   interactionId: string;
   label: string;
+  /** The request's own title ("Final yes to apply: AIR ..."), shown in the note that closes the card. */
+  title?: string;
   kind: string;
   payload: Record<string, unknown>;
   chatId: string;
@@ -55,6 +57,11 @@ export function shortId(interactionId: string): string {
 
 export function wantsHuman(interaction: Interaction): boolean {
   return interaction.status === "pending" && interaction.effectiveResolverPolicy !== "agent_only";
+}
+
+/** " – <request title>" for the note that closes a card, so it is clear what was confirmed. */
+function named(state: CardState): string {
+  return state.title ? `: ${clip(state.title, 80)}` : "";
 }
 
 function clip(text: string, max: number): string {
@@ -192,6 +199,7 @@ export async function deliverInteraction(
     issueId: interaction.issueId,
     interactionId: interaction.id,
     label: issueLabel,
+    title: interaction.title ?? undefined,
     kind: interaction.kind,
     payload: interaction.payload,
     chatId,
@@ -225,8 +233,16 @@ async function submit(
   try {
     await postJson(ctx, `${baseUrl}/api/issues/${state.issueId}/interactions/${state.interactionId}/${action}`, boardToken, body);
   } catch (err) {
-    ctx.logger.error(`Interaction answer failed: ${String(err).slice(0, 200)}`, { interactionId: state.interactionId });
-    return `Failed: ${String(err).slice(0, 160)}`;
+    const text = String(err);
+    ctx.logger.error(`Interaction answer failed: ${text.slice(0, 200)}`, { interactionId: state.interactionId });
+    // Boss often posts a new card for the same task; Paperclip then refuses answers to the old one (HTTP 409).
+    if (/interaction_superseded|superseded_by_newer/i.test(text)) {
+      state.closed = true;
+      await saveCard(ctx, state);
+      await refresh(ctx, token, state, "↪️ Replaced by a newer request on this task. Answer the newest card, or open the task in Paperclip.");
+      return "Replaced by a newer request: answer the newest card";
+    }
+    return `Failed: ${text.slice(0, 160)}`;
   }
   state.closed = true;
   await saveCard(ctx, state);
@@ -280,7 +296,7 @@ export async function handleInteractionCallback(
   let reply = "";
 
   if (action === "acc") {
-    reply = await submit(ctx, token, state, baseUrl, boardToken, "accept", {}, "✅ Confirmed from Telegram.");
+    reply = await submit(ctx, token, state, baseUrl, boardToken, "accept", {}, `✅ Confirmed${named(state)} from Telegram.`);
   } else if (action === "apv") {
     const ids = state.selected.map((i) => options(state)[i]?.id).filter((x): x is string => Boolean(x));
     reply = await submit(ctx, token, state, baseUrl, boardToken, "accept", { selectedOptionIds: ids },
@@ -291,7 +307,7 @@ export async function handleInteractionCallback(
       await sendMessage(ctx, token, state.chatId, `${asStr(state.payload.rejectReasonLabel, "What should change?")} Send your answer as your next message.`);
       reply = "Waiting for your reason";
     } else {
-      reply = await submit(ctx, token, state, baseUrl, boardToken, "reject", {}, "✋ Declined from Telegram.");
+      reply = await submit(ctx, token, state, baseUrl, boardToken, "reject", {}, `✋ Declined${named(state)} from Telegram.`);
     }
   } else if (action === "t" && index >= 0) {
     state.selected = state.selected.includes(index) ? state.selected.filter((i) => i !== index) : [...state.selected, index];
@@ -370,7 +386,7 @@ export async function pollInteractions(
   baseUrl: string,
   boardToken: string | undefined,
 ): Promise<number> {
-  const raw = (await getJson(ctx, `${baseUrl}/api/companies/${companyId}/activity?limit=80`, boardToken)) as
+  const raw = (await getJson(ctx, `${baseUrl}/api/companies/${companyId}/activity?limit=200`, boardToken)) as
     | ActivityEntry[]
     | { activity?: ActivityEntry[]; items?: ActivityEntry[] };
   const list = Array.isArray(raw) ? raw : raw.activity ?? raw.items ?? [];
@@ -389,6 +405,7 @@ export async function pollInteractions(
       const all = (await getJson(ctx, `${baseUrl}/api/issues/${entry.entityId}/interactions`, boardToken)) as Interaction[];
       const interaction = all.find((i) => i.id === id);
       if (!interaction || !wantsHuman(interaction)) {
+        ctx.logger.info(`Interaction card skipped: ${interaction ? `status ${interaction.status}, resolver ${interaction.effectiveResolverPolicy}` : "not found"}`, { interactionId: id });
         seen.add(id);
         continue;
       }

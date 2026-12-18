@@ -107,6 +107,28 @@ describe("button presses", () => {
     expect((env.store.get("ix_abc123def456") as CardState).closed).toBe(true);
   });
 
+  it("tells the user a card was replaced when Paperclip refuses it with 409 superseded", async () => {
+    const state = card("request_confirmation", { prompt: "ok?" });
+    env.store.set("ix_abc123def456", state);
+    const fetchMock = (env.ctx as unknown as { http: { fetch: ReturnType<typeof vi.fn> } }).http.fetch;
+    fetchMock.mockImplementation(async (url: string, init?: { body?: string }) => {
+      env.calls.push({ url, body: init?.body ?? "" });
+      if (url.includes("/api/issues/")) throw new Error('Paperclip API request failed with 409: {"error":"Interaction has been superseded","code":"interaction_superseded"}');
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: 9 } }), text: async () => "" };
+    });
+    await handleInteractionCallback(env.ctx, "tok", "q1", "ix:acc:abc123def456", "http://hub", "board");
+    expect((env.store.get("ix_abc123def456") as CardState).closed).toBe(true);
+    const bodies = env.calls.map((c) => c.body).join("\n");
+    expect(bodies).toContain("Replaced by a newer request");
+    expect(bodies).not.toContain("Failed: Error");
+  });
+
+  it("names the confirmed request in the note that closes the card", async () => {
+    env.store.set("ix_abc123def456", card("request_confirmation", { prompt: "ok?" }, { title: "Final yes to apply: AIR" }));
+    await handleInteractionCallback(env.ctx, "tok", "q1", "ix:acc:abc123def456", "http://hub", "board");
+    expect(env.calls.map((c) => c.body).join("\n")).toContain("Confirmed: Final yes to apply: AIR from Telegram.");
+  });
+
   it("sends the selected option ids when a checkbox list is approved", async () => {
     const state = card("request_checkbox_confirmation", { options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
     env.store.set("ix_abc123def456", state);
