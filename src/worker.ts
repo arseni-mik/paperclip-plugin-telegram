@@ -51,6 +51,7 @@ import {
 } from "./command-registry.js";
 import { handleRegisterWatch, checkWatches } from "./watch-registry.js";
 import { AGENT_ERROR_DEDUPLICATION_WINDOW_MS, DEFAULT_CONFIG, METRIC_NAMES } from "./constants.js";
+import { withCompanyState } from "./scoped-state.js";
 import { EscalationManager } from "./escalation.js";
 import type { EscalationEvent } from "./escalation.js";
 import { forwardChatReply, handleChatMessage, isChatEnabled, isChatIssueEvent, isNotifiableAgentIssue, updatedStatus, closingComment, splitMessage } from "./chat.js";
@@ -863,7 +864,9 @@ const enrichAgentName = async (ctx: PluginContext, event: PluginEvent) => {
 };
 
 export const plugin = definePlugin({
-  async setup(ctx) {
+  async setup(hostCtx) {
+    // State lives in the owning company's scope: the host refuses instance-scope calls from timers and the polling loop.
+    const ctx = withCompanyState(hostCtx, () => runtime?.companyId ?? null);
     _pluginCtx = ctx;
 
     // Handlers are registered unconditionally. The feature flags that used to
