@@ -700,47 +700,80 @@ async function checkInteractions(ctx: PluginContext): Promise<void> {
  * needing to tear down and restart the loop, which long-polling has no
  * persistent connection to tear down anyway.
  */
+// The update offset is shared by the background loop and the job fallback below, so an update is never fetched twice.
+let sharedUpdateId: number | null = null;
+let loopLastOkAt = 0;
+let jobPollRunning = false;
+
+/** One getUpdates call plus handling of what it returns. Returns false when Telegram answered ok:false. */
+async function pollOnce(ctx: PluginContext, rt: TelegramRuntime, timeoutSec: number): Promise<boolean> {
+  if (sharedUpdateId === null) sharedUpdateId = await getPersistedTelegramUpdateOffset(ctx);
+  const lastUpdateId = sharedUpdateId;
+  ctx.logger.debug("Telegram poll tick", { lastUpdateId });
+  const res = await ctx.http.fetch(
+    `${TELEGRAM_API}/bot${rt.token}/getUpdates?offset=${lastUpdateId + 1}&timeout=${timeoutSec}&allowed_updates=["message","callback_query"]`,
+    { method: "GET" },
+  );
+  const data = (await res.json()) as {
+    ok: boolean;
+    result?: TelegramUpdate[];
+    description?: string;
+    error_code?: number;
+  };
+  if (data.ok && data.result) {
+    sharedUpdateId = await processTelegramUpdateBatch({
+      updates: data.result,
+      lastUpdateId,
+      handleUpdate: (update) => handleUpdate(ctx, rt.token, rt.config, update, rt.baseUrl, rt.publicUrl, undefined, [...deliveredCompanyIds]),
+      persistOffset: (updateId) => persistTelegramUpdateOffset(ctx, updateId),
+      logger: ctx.logger,
+    });
+    return true;
+  }
+  ctx.logger.warn("Telegram getUpdates: unexpected response", {
+    ok: data.ok,
+    hasResult: !!data.result,
+    description: data.description,
+    error_code: data.error_code,
+  });
+  return false;
+}
+
+function inboundEnabled(rt: TelegramRuntime | null): rt is TelegramRuntime {
+  return !!rt && (rt.config.enableCommands || rt.config.enableInbound || isChatEnabled(rt.config));
+}
+
+/**
+ * Long-polls Telegram for inbound updates. Started once, the first time a
+ * configuration delivery resolves a usable bot token, and runs for the life
+ * of the worker process (stopped only by `plugin.stopping`).
+ *
+ * Reads `runtime` fresh on every iteration instead of closing over a token or
+ * config captured at start time: a bot-token rotation or a flag flip
+ * (enableCommands/enableInbound) takes effect on the next tick without
+ * needing to tear down and restart the loop, which long-polling has no
+ * persistent connection to tear down anyway.
+ *
+ * The loop makes proactive calls (no host invocation). Paperclip 2026.1221 refuses those with "Missing or unknown
+ * invocation scope" whenever an agent-started invocation is active, which can be nearly always on a busy hub. While
+ * the loop is refused, the `check-interactions` job polls instead (`pollFromJob`): its calls carry the job's own scope.
+ */
 async function pollUpdates(ctx: PluginContext): Promise<void> {
   ctx.logger.info("Telegram polling loop starting");
-  let lastUpdateId = await getPersistedTelegramUpdateOffset(ctx);
   while (pollingActive) {
     const rt = runtime;
-    if (!rt || !(rt.config.enableCommands || rt.config.enableInbound || isChatEnabled(rt.config))) {
+    if (!inboundEnabled(rt) || jobPollRunning) {
       await new Promise((r) => setTimeout(r, 2000));
       continue;
     }
     try {
-      ctx.logger.debug("Telegram poll tick", { lastUpdateId });
       if (Date.now() - lastInteractionCheck >= 30_000) {
         lastInteractionCheck = Date.now();
         void checkInteractions(ctx).catch((err) => ctx.logger.warn("Interaction check failed", { error: String(err) }));
       }
-      const res = await ctx.http.fetch(
-        `${TELEGRAM_API}/bot${rt.token}/getUpdates?offset=${lastUpdateId + 1}&timeout=10&allowed_updates=["message","callback_query"]`,
-        { method: "GET" },
-      );
-      const data = (await res.json()) as {
-        ok: boolean;
-        result?: TelegramUpdate[];
-        description?: string;
-        error_code?: number;
-      };
-
-      if (data.ok && data.result) {
-        lastUpdateId = await processTelegramUpdateBatch({
-          updates: data.result,
-          lastUpdateId,
-          handleUpdate: (update) => handleUpdate(ctx, rt.token, rt.config, update, rt.baseUrl, rt.publicUrl, undefined, [...deliveredCompanyIds]),
-          persistOffset: (updateId) => persistTelegramUpdateOffset(ctx, updateId),
-          logger: ctx.logger,
-        });
+      if (await pollOnce(ctx, rt, 10)) {
+        loopLastOkAt = Date.now();
       } else {
-        ctx.logger.warn("Telegram getUpdates: unexpected response", {
-          ok: data.ok,
-          hasResult: !!data.result,
-          description: data.description,
-          error_code: data.error_code,
-        });
         // ok:false (revoked token/401, 409 conflict, 429) returns immediately
         // rather than honoring timeout=10, and fetch does not throw on non-2xx,
         // so without this the loop spins hot — flooding logs and hammering
@@ -753,6 +786,25 @@ async function pollUpdates(ctx: PluginContext): Promise<void> {
     }
   }
   ctx.logger.warn("Telegram polling loop exited", { pollingActive });
+}
+
+/**
+ * Fallback for a refused polling loop: runs inside the `check-interactions` job (every minute) and polls for about
+ * 40 seconds. Does nothing while the loop itself is working, so an update is never taken by both.
+ */
+async function pollFromJob(ctx: PluginContext): Promise<void> {
+  const rt = runtime;
+  if (!inboundEnabled(rt) || jobPollRunning || Date.now() - loopLastOkAt < 30_000) return;
+  jobPollRunning = true;
+  const until = Date.now() + 40_000;
+  try {
+    ctx.logger.info("Telegram polling from the job (background loop is refused by the host)");
+    while (Date.now() < until && pollingActive) {
+      if (!(await pollOnce(ctx, rt, 10))) break;
+    }
+  } finally {
+    jobPollRunning = false;
+  }
 }
 
 async function resolveIssueLinksOpts(ctx: PluginContext, publicUrl: string, companyId: string): Promise<IssueLinksOpts> {
@@ -1119,6 +1171,11 @@ export const plugin = definePlugin({
         await runInteractionCheck();
       } catch (err) {
         ctx.logger.warn("Interaction check failed", { error: String(err) });
+      }
+      try {
+        await pollFromJob(ctx);
+      } catch (err) {
+        ctx.logger.error("Telegram polling from the job failed", { error: String(err) });
       }
     });
 
