@@ -704,6 +704,8 @@ async function checkInteractions(ctx: PluginContext): Promise<void> {
 let sharedUpdateId: number | null = null;
 let loopLastOkAt = 0;
 let jobPollRunning = false;
+let eventPollRunning = false;
+let lastEventPoll = 0;
 
 /** One getUpdates call plus handling of what it returns. Returns false when Telegram answered ok:false. */
 async function pollOnce(ctx: PluginContext, rt: TelegramRuntime, timeoutSec: number): Promise<boolean> {
@@ -762,7 +764,7 @@ async function pollUpdates(ctx: PluginContext): Promise<void> {
   ctx.logger.info("Telegram polling loop starting");
   while (pollingActive) {
     const rt = runtime;
-    if (!inboundEnabled(rt) || jobPollRunning) {
+    if (!inboundEnabled(rt) || jobPollRunning || eventPollRunning) {
       await new Promise((r) => setTimeout(r, 2000));
       continue;
     }
@@ -804,6 +806,27 @@ async function pollFromJob(ctx: PluginContext): Promise<void> {
     }
   } finally {
     jobPollRunning = false;
+  }
+}
+
+/**
+ * Second fallback for a refused polling loop. Host invocations that carry an event (unlike the loop, and on this host
+ * unlike the job) are admitted, so while the loop has not succeeded for 20 s every event handler takes one short poll
+ * (timeout 0), at most every 4 s. The loop pauses while this runs, so an update is never handled twice.
+ */
+async function pollFromEvent(ctx: PluginContext): Promise<void> {
+  const rt = runtime;
+  if (!inboundEnabled(rt) || jobPollRunning || eventPollRunning) return;
+  const now = Date.now();
+  if (now - loopLastOkAt < 20_000 || now - lastEventPoll < 4_000) return;
+  lastEventPoll = now;
+  eventPollRunning = true;
+  try {
+    await pollOnce(ctx, rt, 0);
+  } catch (err) {
+    ctx.logger.warn("Telegram polling from an event failed", { error: String(err) });
+  } finally {
+    eventPollRunning = false;
   }
 }
 
@@ -1180,6 +1203,7 @@ export const plugin = definePlugin({
     });
 
     ctx.events.on("activity.logged", async (event: PluginEvent) => {
+      await pollFromEvent(ctx);
       const payload = event.payload as Record<string, unknown>;
       if (str(payload.action) !== "issue.thread_interaction_created") return;
       try {
